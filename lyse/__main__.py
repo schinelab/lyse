@@ -14,6 +14,7 @@
 """
 import os
 import labscript_utils.excepthook
+labscript_utils.excepthook.install()
 import importlib.metadata
 
 # Associate app windows with OS menu shortcuts, must be before any GUI calls, apparently
@@ -41,10 +42,12 @@ import pandas
 # Labscript imports
 splash.update_text('importing zprocess (zlog and zlock must be running)')
 from labscript_utils.ls_zprocess import ProcessTree
+from zprocess import port_in_use
 
 splash.update_text('importing labscript suite modules')
 from labscript_utils.labconfig import LabConfig, save_appconfig, load_appconfig
 from labscript_utils.setup_logging import setup_logging
+from labscript_utils.qtwidgets.application import setup_application
 from labscript_utils.qtwidgets.outputbox import OutputBox
 from labscript_utils import dedent
 
@@ -121,23 +124,30 @@ class Lyse(object):
         self.logger = setup_logging('lyse')
         labscript_utils.excepthook.set_logger(self.logger)
         self.logger.info('\n\n===============starting===============\n')
-        self.logger.info(f'Qt Environment: {QT_ENV}')
-        self.logger.info(f'PySide/PyQt version: {PYQT_VERSION_STR}')
-        self.logger.info(f'Qt version: {QT_VERSION_STR}')
+        self.logger.info('Qt Environment: %s', QT_ENV)
+        self.logger.info('PySide/PyQt version: %s', PYQT_VERSION_STR)
+        self.logger.info('Qt version: %s', QT_VERSION_STR)
 
         # Second: read lyse config
         self.setup_config()
+        port = int(self.exp_config.get('ports', 'lyse'))
+        if port_in_use(port):
+            message = (
+                f"lyse cannot start because port {port}, which is the lyse port in the "
+                "labconfig, is in use. Another copy of lyse is probably running."
+            )
+            self.logger.error(message)
+            splash.hide()
+            # Upon seeing a ctrl-c interrupt, close the message box:
+            signal.signal(signal.SIGINT, lambda *args: qapplication.exit())
+            QtWidgets.QMessageBox.critical(None, 'lyse', message)
+            sys.exit(1)
 
         # Third: connect to zprocess and set a meaningful name for zlock client id:
         self.process_tree = ProcessTree.instance()
         self.process_tree.zlock_client.set_process_name('lyse')
 
-        # Forth: start remote communication server
-        self.port = int(self.exp_config.get('ports', 'lyse'))
-        self.server = lyse.communication.WebServer(self,  self.port)
-        self.logger.info(f'Started lyse server on port {self.port}')
-
-        # Last: UI setup
+        # Fourth: UI setup
         self.qapplication = qapplication
         loader = UiLoader()
         self.ui = loader.load(os.path.join(lyse.utils.LYSE_DIR, 'user_interface/main.ui'), LyseMainWindow(self))
@@ -161,6 +171,12 @@ class Lyse(object):
         self.filebox = lyse.filebox.FileBox(self, self.ui.verticalLayout_filebox, self.exp_config,
                                to_singleshot, from_singleshot, to_multishot, from_multishot)
         self.logger.info('Boxes loaded')
+
+        # Last: start the remote communication server, which puts submitted shots in the
+        # filebox's incoming queue:
+        self.port = int(self.exp_config.get('ports', 'lyse'))
+        self.server = lyse.communication.WebServer(self, self.port)
+        self.logger.info('Started lyse server on port %s', self.port)
 
         self.last_save_config_file = None
         self.last_save_data = None
@@ -268,7 +284,7 @@ class Lyse(object):
             elif reply == QtWidgets.QMessageBox.Yes:
                 self.load_configuration(self.last_save_config_file)
         else:
-            lyse.utils.gui.error_dialog(self.app, 'no changes to revert')
+            lyse.utils.gui.error_dialog(self, 'no changes to revert')
 
     def on_save_configuration_as_triggered(self):
         if self.last_save_config_file is not None:
@@ -374,12 +390,14 @@ class Lyse(object):
         self.last_save_config_file = filename
         self.ui.actionSave_configuration.setText('Save configuration %s' % filename)
         save_data = load_appconfig(filename).get('lyse_state', {})
+        additions = []
         if 'singleshot' in save_data:
-            self.singleshot_routinebox.add_routines(save_data['singleshot'], clear_existing=True)
+            additions.append((self.singleshot_routinebox, save_data['singleshot'], True))
+        if 'multishot' in save_data:
+            additions.append((self.multishot_routinebox, save_data['multishot'], True))
+        lyse.routines.add_routines(additions)
         if 'lastsingleshotfolder' in save_data:
             self.singleshot_routinebox.last_opened_routine_folder = save_data['lastsingleshotfolder']
-        if 'multishot' in save_data:
-            self.multishot_routinebox.add_routines(save_data['multishot'], clear_existing=True)
         if 'lastmultishotfolder' in save_data:
             self.multishot_routinebox.last_opened_routine_folder = save_data['lastmultishotfolder']
         if 'lastfileboxfolder' in save_data:
@@ -399,7 +417,7 @@ class Lyse(object):
         """Load only the window geometry from the config file. It's useful to have this
         separate from the rest of load_configuration so that it can be called before the
         window is shown."""
-        save_data = load_appconfig(filename)['lyse_state']
+        save_data = load_appconfig(filename).get('lyse_state', {})
         if 'screen_geometry' not in save_data:
             return
         screen_geometry = save_data['screen_geometry']
@@ -458,13 +476,16 @@ class Lyse(object):
                 filename = "dataframe_{}_{}.pkl".format(sequence.to_pydatetime().strftime("%Y%m%dT%H%M%S"),labscript[:-3])
                 if not choose_folder:
                     save_path = os.path.dirname(sequence_df['filepath'].iloc[0])
-                sequence_df.infer_objects()
-                for col in sequence_df.columns :
+                for col in sequence_df.columns:
                     if sequence_df[col].dtype == object:
-                        sequence_df[col] = pandas.to_numeric(sequence_df[col], errors='ignore')
+                        try:
+                            sequence_df[col] = pandas.to_numeric(sequence_df[col])
+                        except (ValueError, TypeError):
+                            pass
+                sequence_df = sequence_df.infer_objects()
                 sequence_df.to_pickle(os.path.join(save_path, filename))
         else:
-            lyse.utils.gui.error_dialog(self.app, 'Dataframe is empty')
+            lyse.utils.gui.error_dialog(self, 'Dataframe is empty')
 
     def on_load_dataframe_triggered(self):
         default = os.path.join(self.exp_config.get('paths', 'experiment_shot_storage'), 'dataframe.pkl')
@@ -483,7 +504,7 @@ class Lyse(object):
         if file.endswith('.msg'):
             # try to read msgpack in case using older pandas
             try:
-                df = pandas.read_msgpack(file).sort_values("run time").reset_index()
+                df = pandas.read_msgpack(file).sort_values("run time").reset_index(drop=True)
                 # raise a deprecation warning if this succeeds
                 msg = """msgpack support is being dropped by pandas >= 1.0.0.
                 Please resave this dataframe to use the new format."""
@@ -495,7 +516,7 @@ class Lyse(object):
                 You can then read this dataframe and resave it with the new format."""
                 raise DeprecationWarning(dedent(msg)) from err
         else:
-            df = pandas.read_pickle(file).sort_values("run time").reset_index()
+            df = pandas.read_pickle(file).sort_values("run time").reset_index(drop=True)
                 
         # Check for changes in the shot files since the dataframe was exported
         def changed_since(filepath, time):
@@ -550,12 +571,9 @@ if __name__ == "__main__":
         current_style = qapplication.styleSheet()
         qapplication.setStyleSheet(current_style + extra_styles)
 
+    setup_application(qapplication)
     app = Lyse(qapplication)
 
-    # Let the interpreter run every 500ms so it sees Ctrl-C interrupts:
-    timer = QtCore.QTimer()
-    timer.start(500)
-    timer.timeout.connect(lambda: None)  # Let the interpreter run each 500 ms.
     # Upon seeing a ctrl-c interrupt, quit the event loop
     signal.signal(signal.SIGINT, lambda *args: qapplication.exit())
     
@@ -564,3 +582,19 @@ if __name__ == "__main__":
 
     # Shutdown the webserver.
     app.server.shutdown()
+
+    app.output_box.shutdown()
+
+    # Delete the windows now, rather than in PyQt's QObject cleanup at exit, during which
+    # Python code that creates or destroys wrapped Qt objects can crash the interpreter
+    # (https://github.com/Python-SIP/sip/pull/121). This can be removed once PyQt5-sip
+    # and PyQt6-sip releases include that fix.
+    from qtutils.qt import PYQT_LIBS
+    if QT_ENV in PYQT_LIBS:
+        import importlib
+        sip = importlib.import_module(f'{QT_ENV}.sip')
+        for widget in qapplication.topLevelWidgets():
+            # Other top-level widgets are owned by C++ objects, which delete them
+            if sip.ispyowned(widget):
+                widget.deleteLater()
+        qapplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)

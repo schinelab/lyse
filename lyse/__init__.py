@@ -31,6 +31,7 @@ from labscript_utils.ls_zprocess import zmq_get
 from labscript_utils.dict_diff import dict_diff
 
 from labscript_utils.properties import get_attributes, get_attribute, set_attributes
+from labscript_utils.shot_utils import get_shot_globals
 
 # lyse imports
 import lyse.dataframe_utilities
@@ -38,15 +39,21 @@ import lyse.utils
 
 # Import this way so LYSE_DIR is exposed when someone does import lyse or from lyse import *
 from lyse.utils import LYSE_DIR
-from lyse.utils.worker import register_plot_class, delay_results_return
+from lyse.utils.worker import register_plot_class, delay_results_return, figure_to_clipboard
 
 __all__ = [
     # interacting with lyse internals
     'LYSE_DIR',
     'register_plot_class',
     'delay_results_return',
-    # lyse analysis API objects
-    'path',  # needed so old star imports know to pull `path` from the lazy loader here
+    'figure_to_clipboard',
+    # lyse analysis API objects, which the lazy loader below reads from
+    # lyse.utils.worker so that star imports see the values set by the analysis
+    # subprocess
+    'path',
+    'spinning_top',
+    'Plot',
+    'plots',
     'routine_storage',
     'data',
     'globals_diff',
@@ -55,7 +62,7 @@ __all__ = [
     'Sequence',
 ]
 
-if len(sys.argv) > 1:
+if len(sys.argv) > 1 and h5py.is_hdf5(sys.argv[1]):
     warnings.warn("Running standalone single-shot lyse scripts is deprecated. "
                   "If you need this feature, let the developers know so it is not removed.",
                   FutureWarning)
@@ -70,11 +77,12 @@ if 'sphinx' in sys.modules:
     Can be passed as a command line argument, but this behavior is deprecated.
     """
 
-# lazy import so we catch updated path from analysis subprocess
+# These names are read from lyse.utils.worker on each access, so that the values set by
+# the analysis subprocess are seen.
 def __getattr__(name):
-    if name == 'path':
-        from lyse.utils.worker import path
-        return path
+    if name in ('path', 'spinning_top', 'Plot', 'plots', 'delay_event'):
+        import lyse.utils.worker
+        return getattr(lyse.utils.worker, name)
     else:
         raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
@@ -98,7 +106,8 @@ retained. An alternate method should be used to store data if desired in
 these cases."""
 
 
-def data(filepath=None, host='localhost', port=lyse.utils.LYSE_PORT, timeout=5, n_sequences=None, filter_kwargs=None):
+def data(filepath=None, host='localhost', port=lyse.utils.LYSE_PORT, timeout=5, n_sequences=None, filter_kwargs=None,
+         columns=None):
     """Get data from the lyse dataframe or a file.
     
     This function allows for either extracting information from a run's hdf5
@@ -107,14 +116,15 @@ def data(filepath=None, host='localhost', port=lyse.utils.LYSE_PORT, timeout=5, 
     `filepath` is not provided then the dataframe in lyse, or a portion of it,
     will be returned.
     
-    Often only part of the lyse dataframe is needed, so the `n_sequences` and
-    `filter_kwargs` arguments provide ways to restrict what parts of the lyse
-    dataframe are returned. The dataframe can be quite large, so only requesting
-    a small part of it can speed up the execution of `lyse.data()` noticeably.
-    Setting `n_sequences` makes this function return only the rows of the lyse
-    dataframe that correspond to the `n_sequences` most recent sequences, where
-    one sequence corresponds to one call to engage in runmanager. Additionally,
-    the `Dataframe.filter()` method can be called on the dataframe before it is
+    Often only part of the lyse dataframe is needed, so the `n_sequences`,
+    `columns` and `filter_kwargs` arguments provide ways to restrict what parts of
+    the lyse dataframe are returned. The dataframe can be quite large, so only
+    requesting a small part of it can speed up the execution of `lyse.data()`
+    noticeably. Setting `n_sequences` makes this function return only the rows of
+    the lyse dataframe that correspond to the `n_sequences` most recent sequences,
+    where one sequence corresponds to one call to engage in runmanager. Setting
+    `columns` makes it return only the named columns. Additionally, the
+    `Dataframe.filter()` method can be called on the dataframe before it is
     transmitted, and the arguments specified in `filter_kwargs` are passed to
     that method.
 
@@ -149,13 +159,25 @@ def data(filepath=None, host='localhost', port=lyse.utils.LYSE_PORT, timeout=5, 
             then `Dataframe.filter()` will not be called. See
             :meth:`pandas:pandas.DataFrame.filter` for more information.
             Defaults to `None`.
+        columns (list, optional): The names of the columns to return. A name is
+            a string, or a tuple of strings for a column with a hierarchical
+            name, such as `('fit', 'amplitude')`. A name does not need the empty
+            strings that pad the column names of the dataframe to the same
+            length. A name that is not the name of a column selects every column
+            with a name that begins with it, so that `'fit'` selects all the
+            results saved by an analysis routine named `fit`. The columns used
+            as the index of the rows are always included. The columns are
+            returned sorted by name. If set to `None`, then all columns are
+            returned. Defaults to `None`.
 
     Raises:
         ValueError: If `n_sequences` isn't `None` or a nonnegative integer, then
             a `ValueError` is raised. Note that no `ValueError` is raised if
             `n_sequences` is greater than the number of sequences available. In
             that case as all available sequences are returned, i.e. the entire
-            lyse dataframe is returned.
+            lyse dataframe is returned. A `ValueError` is also raised if
+            `columns` isn't `None` or a list or tuple of names.
+        KeyError: If a name in `columns` names no columns of the dataframe.
 
     Returns:
         :obj:`pandas:pandas.DataFrame` or :obj:`pandas:pandas.Series`: If
@@ -176,30 +198,41 @@ def data(filepath=None, host='localhost', port=lyse.utils.LYSE_PORT, timeout=5, 
                 msg = """filter must be None or a dictionary but was 
                     {filter_kwargs}.""".format(filter_kwargs=filter_kwargs)
                 raise ValueError(dedent(msg))
+        if columns is not None:
+            if not isinstance(columns, (list, tuple)) or not all(
+                isinstance(name, str)
+                or (isinstance(name, tuple) and all(isinstance(part, str) for part in name))
+                for name in columns
+            ):
+                msg = """columns must be None or a list of strings and tuples of
+                    strings but was {columns}.""".format(columns=columns)
+                raise ValueError(dedent(msg))
 
         # Allow sending 'get dataframe' (without the enclosing list) if
-        # n_sequences and filter_kwargs aren't provided. This is for backwards
-        # compatibility in case the server is running an outdated version of
-        # lyse.
-        if n_sequences is None and filter_kwargs is None:
+        # n_sequences and filter_kwargs aren't provided, and the command without
+        # columns if they are not provided. This is for backwards compatibility in
+        # case the server is running an outdated version of lyse.
+        if n_sequences is None and filter_kwargs is None and columns is None:
             command = 'get dataframe'
-        else:
+        elif columns is None:
             command = ('get dataframe', n_sequences, filter_kwargs)
+        else:
+            command = ('get dataframe', n_sequences, filter_kwargs, list(columns))
         df = zmq_get(port, host, command, timeout)
         if isinstance(df, str) and df.startswith('error: operation not supported'):
             # Sending a tuple for command to an outdated lyse servers causes it
             # to reply with an error message.
-            msg = """The lyse server does not support n_sequences or filter_kwargs.
-                Call this function without providing those arguments to communicate
-                with this server, or upgrade the version of lyse running on the
-                server."""
+            msg = """The lyse server does not support n_sequences, filter_kwargs or
+                columns. Call this function without providing those arguments to
+                communicate with this server, or upgrade the version of lyse running
+                on the server."""
             raise ValueError(dedent(msg))
         # Ensure conversion to multiindex is done, which needs to be done here
         # if the server is running an outdated version of lyse.
         lyse.dataframe_utilities.rangeindex_to_multiindex(df, inplace=True)
         return df
 
-def globals_diff(run1, run2, group=None):
+def globals_diff(run1, run2):
     """Take a diff of the globals between two runs.
 
     Uses the :obj:`labscript-utils:dict_diff` function.
@@ -207,15 +240,13 @@ def globals_diff(run1, run2, group=None):
     Args:
         run1 (:obj:`Run`): First Run to compare.
         run2 (:obj:`Run`): Second Run to compare.
-        group (str, optional): When `None` (default), compare all groups.
-            Otherwise, only compare globals in `group`.
 
     Returns:
         dict: Dictionary of differences between globals in the form `key:[val1,val2]`
         pairs. Keys unique to either dictionary are returned as `key:[val1,'-']` or
         `key:['-',val2]`.
     """
-    return dict_diff(run1.get_globals(group), run2.get_globals(group))
+    return dict_diff(run1.get_globals(), run2.get_globals())
  
 def open_file(mode):
     """Decorator for lyse functions to allow using previously opened file with context manager.
@@ -667,13 +698,14 @@ class Run(object):
                 )
             raise PermissionError(dedent(msg))
         set_attributes(self.h5_file[group], {name: value})
-        
+
         if spinning_top:
-            if self.h5_path not in _updated_data:
-                _updated_data[self.h5_path] = {}
-            if group.startswith('results'):
-                toplevel = group.replace('results/', '', 1)
-                _updated_data[self.h5_path][toplevel, name] = value
+            # The lyse dataframe holds the attributes of the groups directly under
+            # 'data' and 'results', with the values as they are read back from the file.
+            group_path = group.strip('/').split('/')
+            if len(group_path) == 2 and group_path[0] in ('data', 'results'):
+                row_data = _updated_data.setdefault(self.h5_path, {})
+                row_data[group_path[1], name] = get_attribute(self.h5_file[group], name)
 
     @open_file('r+')
     def save_result_array(self, name, data, group=None, 
@@ -955,23 +987,13 @@ class Run(object):
         return get_attributes(self.h5_file['images'][orientation])
 
     @open_file('r')
-    def get_globals(self, group=None):
+    def get_globals(self):
         """Get globals from the shot.
-
-        Args:
-            group (str, optional): If `None`, return all global variables.
-                If defined, only return globals from `group`.
 
         Returns:
             dict: Dictionary of globals and their values.
         """
-        if not group:
-            return dict(self.h5_file['globals'].attrs)
-        else:
-            try:
-                return dict(self.h5_file['globals'][group].attrs)
-            except KeyError:
-                return {}
+        return get_shot_globals(self.h5_file)
 
     @open_file('r')
     def get_globals_raw(self, group=None):
@@ -1034,7 +1056,7 @@ class Run(object):
         """
         expansion_dict = {}
         def append_expansion(name, obj):
-            if 'expansion' in name:
+            if name.split('/')[-1] == 'expansion':
                 temp_dict = dict(obj.attrs)
                 for key, val in temp_dict.items():
                     if val:
@@ -1074,7 +1096,7 @@ class Run(object):
         # Define method that when applied to an hdf5 group adds all of its
         # globals and units to the units dict.
         def append_units(name, obj):
-            if 'units' in name:
+            if name.split('/')[-1] == 'units':
                 units.update(dict(obj.attrs))
         try:
             self.h5_file[path].visititems(append_units)
@@ -1094,20 +1116,18 @@ class Run(object):
         except KeyError:
             return []
                 
-    def globals_diff(self, other_run, group=None):
+    def globals_diff(self, other_run):
         """Take a diff between this run and another run.
 
-        This calls :obj:`globals_diff(self, other_run, group) <globals_diff>`.
+        This calls :obj:`globals_diff(self, other_run) <globals_diff>`.
 
         Args:
             other_run (:obj:`Run`): Run to compare to.
-            group (str, optional): When `None` (default), compare all globals.
-                Otherwise only compare globals in `group`. 
 
         Returns:
             dict: Dictionary of different globals.
         """
-        return globals_diff(self, other_run, group)            
+        return globals_diff(self, other_run)            
     
         
 class Sequence(Run):
@@ -1116,6 +1136,9 @@ class Sequence(Run):
 
         This is typically used to save results from a multi-shot analysis to
         an independent h5 file.
+
+        The `runs` attribute is a dictionary of read-only :obj:`Run` objects, one for
+        each run, keyed by file path.
 
         Args:
             h5_path (str): Path to h5 file to save to. If file does not exist,

@@ -17,13 +17,6 @@
 from qtutils.qt import QtCore, QtGui, QtWidgets
 from qtutils.qt.QtCore import pyqtSignal as Signal
 
-class UneditableModel(QtGui.QStandardItemModel):
-
-    def flags(self, index):
-        """Return flags as normal except that the ItemIsEditable
-        flag is always False"""
-        result = QtGui.QStandardItemModel.flags(self, index)
-        return result & ~QtCore.Qt.ItemIsEditable
 
 class EditColumnsDialog(QtWidgets.QDialog):
     close_signal = Signal()
@@ -38,23 +31,14 @@ class EditColumnsDialog(QtWidgets.QDialog):
 
 class ItemDelegate(QtWidgets.QStyledItemDelegate):
 
-    """An item delegate with a fixed height and a progress bar in one column"""
-    EXTRA_ROW_HEIGHT = 2
+    """An item delegate with a progress bar in one column"""
 
-    def __init__(self, app, view, model, col_status, role_status_percent):
+    def __init__(self, app, model, col_status, role_status_percent):
         self.app = app
-        self.view = view
         self.model = model
         self.COL_STATUS = col_status
         self.ROLE_STATUS_PERCENT = role_status_percent
         QtWidgets.QStyledItemDelegate.__init__(self)
-
-    def sizeHint(self, *args, **kwargs):
-        fontmetrics = QtGui.QFontMetrics(self.view.font())
-        text_height = fontmetrics.height()
-        row_height = text_height + self.EXTRA_ROW_HEIGHT
-        size = QtWidgets.QStyledItemDelegate.sizeHint(self, *args, **kwargs)
-        return QtCore.QSize(size.width(), row_height)
 
     def paint(self, painter, option, index):
         if index.column() == self.COL_STATUS:
@@ -70,10 +54,10 @@ class ItemDelegate(QtWidgets.QStyledItemDelegate):
                 # Set up a QStyleOptionProgressBar to precisely mimic the
                 # environment of a progress bar.
                 progress_bar_option = QtWidgets.QStyleOptionProgressBar()
-                progress_bar_option.state = QtWidgets.QStyle.State_Enabled
+                progress_bar_option.state = QtWidgets.QStyle.State_Enabled | QtWidgets.QStyle.State_Horizontal
                 progress_bar_option.direction = self.app.qapplication.layoutDirection()
                 progress_bar_option.rect = option.rect
-                progress_bar_option.fontMetrics = self.app.qapplication.fontMetrics()
+                progress_bar_option.fontMetrics = QtGui.QFontMetrics(self.app.qapplication.font())
                 progress_bar_option.minimum = 0
                 progress_bar_option.maximum = 100
                 progress_bar_option.textAlignment = QtCore.Qt.AlignCenter

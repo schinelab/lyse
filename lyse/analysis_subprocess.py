@@ -13,32 +13,40 @@
 """Analysis subprocess definitions and routines
 """
  
-import labscript_utils.excepthook # I do magic stuff, so import must be in place
+import labscript_utils.excepthook
+labscript_utils.excepthook.install()
 import labscript_utils.h5_lock, h5py
 
 from labscript_utils.ls_zprocess import ProcessTree
+from zprocess import KillLock, interrupt_main_thread
 
 import sys
 import os
+import signal
 import threading
 import traceback
 import time
 from types import ModuleType
 
+# Matplotlib uses the Qt binding that is already imported, so qtutils.qt must be imported
+# before any matplotlib backend:
 from qtutils.qt import QtCore, QtGui, QtWidgets, QT_ENV
 from qtutils.qt.QtCore import pyqtSignal as Signal
 from qtutils.qt.QtCore import QSettings, QByteArray
 
 from qtutils import inmain, inmain_decorator, UiLoader
 import qtutils.icons
+from qtutils.icons import Icon
 
 import multiprocessing
 
-from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
+from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 
 # Labscript imports
 from labscript_utils.modulewatcher import ModuleWatcher
+from labscript_utils.labconfig import LabConfig
 from labscript_utils import dedent
+from labscript_utils.qtwidgets.application import setup_application
 
 
 # Associate app windows with OS menu shortcuts:
@@ -57,9 +65,26 @@ if (
 ):
     multiprocessing.set_start_method('spawn')
 
-# read labconfig once for plot window locations
-autoload_config_file = lyse.utils.LABCONFIG.get('lyse', 'autoload_config_file')
-config_dir = os.path.dirname(autoload_config_file)
+def plot_settings_dir():
+    """The directory of the ini files that hold the plot window geometry: the directory
+    of the autoload config file, or the lyse app_saved_configs directory if the labconfig
+    has no autoload config file."""
+    try:
+        return os.path.dirname(lyse.utils.LABCONFIG.get('lyse', 'autoload_config_file'))
+    except (LabConfig.NoOptionError, LabConfig.NoSectionError):
+        pass
+    try:
+        app_saved_configs = lyse.utils.LABCONFIG.get('DEFAULT', 'app_saved_configs')
+    except LabConfig.NoOptionError:
+        app_saved_configs = os.path.join(
+            lyse.utils.LABCONFIG.get('DEFAULT', 'labscript_suite'),
+            'userlib',
+            'app_saved_configs',
+            lyse.utils.LABCONFIG.get('DEFAULT', 'apparatus_name'),
+        )
+    return os.path.join(app_saved_configs, 'lyse')
+
+config_dir = plot_settings_dir()
 
 class PlotWindowCloseEvent(QtGui.QCloseEvent):
     def __init__(self, force, *args, **kwargs):
@@ -131,13 +156,13 @@ class Plot(object):
         self.navigation_toolbar = NavigationToolbar(self.canvas, self.ui)
 
         self.lock_action = self.navigation_toolbar.addAction(
-            QtGui.QIcon(':qtutils/fugue/lock-unlock'),
+            Icon(':qtutils/fugue/lock-unlock'),
            'Lock axes', self.on_lock_axes_triggered)
         self.lock_action.setCheckable(True)
         self.lock_action.setToolTip('Lock axes')
 
         self.copy_to_clipboard_action = self.navigation_toolbar.addAction(
-            QtGui.QIcon(':qtutils/fugue/clipboard--arrow'),
+            Icon(':qtutils/fugue/clipboard--arrow'),
            'Copy to clipboard', self.on_copy_to_clipboard_triggered)
         self.copy_to_clipboard_action.setToolTip('Copy to clipboard')
         self.copy_to_clipboard_action.setShortcut(QtGui.QKeySequence.Copy)
@@ -156,10 +181,10 @@ class Plot(object):
     def on_lock_axes_triggered(self):
         if self.lock_action.isChecked():
             self.lock_axes = True
-            self.lock_action.setIcon(QtGui.QIcon(':qtutils/fugue/lock'))
+            self.lock_action.setIcon(Icon(':qtutils/fugue/lock'))
         else:
             self.lock_axes = False
-            self.lock_action.setIcon(QtGui.QIcon(':qtutils/fugue/lock-unlock'))
+            self.lock_action.setIcon(Icon(':qtutils/fugue/lock-unlock'))
 
     def on_copy_to_clipboard_triggered(self):
         lyse.utils.worker.figure_to_clipboard(self.figure)
@@ -299,13 +324,28 @@ class AnalysisWorker(object):
         self.routine_module_clean_dict = self.routine_module.__dict__.copy()
         sys.modules[self.routine_module.__name__] = self.routine_module
 
+        # The source of the user's routine when it was last compiled, and the code
+        # object compiled from it:
+        self.routine_source = None
+        self.routine_code = None
+
         # Plot objects, keyed by matplotlib Figure object:
         self.plots = {}
 
         # An object with a method to unload user modules if any have
         # changed on disk:
         self.modulewatcher = ModuleWatcher()
-        
+
+        # Set while the main thread is running the user's routine. on_sigint() raises
+        # KeyboardInterrupt only while this is set, so that the interrupt is raised in
+        # the routine and not in the code that runs after it:
+        self.routine_running = False
+        signal.signal(signal.SIGINT, self.on_sigint)
+
+        # Set when no analysis task is running:
+        self.idle = threading.Event()
+        self.idle.set()
+
         # Start the thread that listens for instructions from the
         # parent process:
         self.mainloop_thread = threading.Thread(target=self.mainloop)
@@ -320,21 +360,56 @@ class AnalysisWorker(object):
         h5py._errors.silence_errors()
         while True:
             task, data = self.from_parent.get()
-            with kill_lock:
-                if task == 'quit':
-                    self.close_plots()
-                    inmain(qapplication.quit)
-                elif task == 'analyse':
-                    path = data
-                    success = self.do_analysis(path)
-                    if success:
-                        if lyse.utils.worker._delay_flag:
-                            lyse.utils.worker.delay_event.wait()
-                        self.to_parent.put(['done', lyse.utils.worker._updated_data])
-                    else:
-                        self.to_parent.put(['error', lyse.utils.worker._updated_data])
-                else:
-                    self.to_parent.put(['error','invalid task %s'%str(task)])
+            if task == 'quit':
+                self.abort_analysis()
+                if not self.idle.wait(lyse.utils.worker._ABORT_TIMEOUT):
+                    print(
+                        'The routine did not stop after %d seconds. The worker will '
+                        'exit when it has no HDF5 file open, or after %d seconds.'
+                        % (
+                            lyse.utils.worker._ABORT_TIMEOUT,
+                            lyse.utils.worker._KILL_LOCK_TIMEOUT,
+                        ),
+                        file=sys.stderr,
+                    )
+                    KillLock().exit_when_released(
+                        timeout=lyse.utils.worker._KILL_LOCK_TIMEOUT
+                    )
+                self.close_plots()
+                inmain(qapplication.quit)
+            elif task == 'analyse':
+                self.idle.clear()
+                # In a thread, so that an abort can be received while the routine runs:
+                thread = threading.Thread(target=self.analysis_task, args=(data,))
+                thread.daemon = True
+                thread.start()
+            elif task == 'abort':
+                self.abort_analysis()
+            else:
+                self.to_parent.put(['error','invalid task %s'%str(task)])
+
+    def analysis_task(self, path):
+        try:
+            success = self.do_analysis(path)
+            if success:
+                if lyse.utils.worker._delay_flag:
+                    lyse.utils.worker.delay_event.wait()
+                self.to_parent.put(['done', lyse.utils.worker._updated_data])
+            else:
+                self.to_parent.put(['error', lyse.utils.worker._updated_data])
+        finally:
+            self.idle.set()
+
+    def abort_analysis(self):
+        """Raise KeyboardInterrupt in the routine if one is running, and end a wait in
+        delay_results_return()."""
+        if not self.idle.is_set():
+            interrupt_main_thread()
+        lyse.utils.worker.delay_event.set()
+
+    def on_sigint(self, signum, frame):
+        if self.routine_running:
+            raise KeyboardInterrupt
 
     @inmain_decorator()
     def close_plots(self):
@@ -373,18 +448,32 @@ class AnalysisWorker(object):
         # Do not let the modulewatcher unload any modules whilst we're working:
         try:
             with self.modulewatcher.lock:
-                # Actually run the user's analysis!
                 with open(self.filepath) as f:
-                    code = compile(
-                        f.read(),
+                    source = f.read()
+                if source != self.routine_source:
+                    self.routine_code = compile(
+                        source,
                         self.routine_module.__file__,
                         'exec',
                         dont_inherit=True,
                     )
-                    exec(code, self.routine_module.__dict__)
-        except Exception:
-            traceback_lines = traceback.format_exception(*sys.exc_info())
-            print('\n'.join(traceback_lines[1:]), file=sys.stderr)
+                    self.routine_source = source
+                try:
+                    self.routine_running = True
+                    # Actually run the user's analysis!
+                    exec(self.routine_code, self.routine_module.__dict__)
+                finally:
+                    self.routine_running = False
+        except KeyboardInterrupt:
+            print('Interrupted', file=sys.stderr)
+            return False
+        except BaseException as e:
+            # sys.exit() with no status or a zero status ends the routine successfully
+            if isinstance(e, SystemExit) and e.code in (None, 0):
+                return True
+            # Omit the frame of this function from the traceback
+            traceback_lines = traceback.format_exception(type(e), e, e.__traceback__.tb_next)
+            sys.stderr.write(''.join(traceback_lines))
             return False
         else:
             return True
@@ -470,13 +559,14 @@ class AnalysisWorker(object):
                 raise RuntimeError('The specified class must be a subclass of lyse.Plot')
             # Instantiate the plot
             self.plots[fig] = cls(fig, identifier, self.filepath)
-        except Exception:
-            traceback_lines = traceback.format_exception(*sys.exc_info())
+        except Exception as e:
+            # Omit the frame of this function from the traceback
+            traceback_lines = traceback.format_exception(type(e), e, e.__traceback__.tb_next)
             message = """Failed to instantiate custom class for plot "{identifier}".
                 Perhaps lyse.register_plot_class() was called incorrectly from your
                 script? The exception raised was:
                 """.format(identifier=identifier)
-            message = dedent(message) + '\n'.join(traceback_lines[1:])
+            message = dedent(message) + ''.join(traceback_lines)
             message += '\n'
             message += 'Due to this error, we used the default lyse.Plot class instead.\n'
             sys.stderr.write(message)
@@ -492,7 +582,7 @@ class AnalysisWorker(object):
         
 if __name__ == '__main__':
 
-    os.environ['MPLBACKEND'] = "qt5agg"
+    os.environ['MPLBACKEND'] = "qtagg"
 
     lyse.utils.worker.spinning_top = True
 
@@ -504,7 +594,6 @@ if __name__ == '__main__':
     process_tree = ProcessTree.connect_to_parent()
     to_parent = process_tree.to_parent
     from_parent = process_tree.from_parent
-    kill_lock = process_tree.kill_lock
     filepath = from_parent.get()
 
     # Rename this module to _analysis_subprocess and put it in sys.modules
@@ -520,6 +609,7 @@ if __name__ == '__main__':
     qapplication = QtWidgets.QApplication.instance()
     if qapplication is None:
         qapplication = QtWidgets.QApplication(sys.argv)
+    setup_application(qapplication)
     worker = AnalysisWorker(filepath, to_parent, from_parent)
     qapplication.exec()
         
