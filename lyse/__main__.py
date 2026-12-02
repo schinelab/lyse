@@ -22,7 +22,7 @@ desktop_app.set_process_appid('lyse')
 
 # Splash screen
 import labscript_utils.splash
-splash = labscript_utils.splash.Splash(os.path.join(os.path.dirname(__file__), 'lyse.svg'))
+splash = labscript_utils.splash.Splash(os.path.join(os.path.dirname(__file__), 'lyse.ico'))
 splash.show()
 
 splash.update_text('importing standard library modules')
